@@ -289,7 +289,7 @@ With the best $C$ and $k$ determined, the radius $p$ is computed by $p = \sqrt{k
 The next issue is that there seems to be a region with particularly noisy/bogus LED positions in a band passing through the center of the dome. This turns out to be explained by occlusion. Some LEDs have no reflections at certain turntable angles, because they are occluded by the camera arm. Such samples will result in completely incorrect LED positions, because some random noise will be treated as a reflection. To fix this, I captured a frame at each turntable position, but with every LED off. I call these "dark frames". For each frame captured with an LED enabled, I subtract the corresponding dark frame. What is left is _only_ the light from the enabled LED. If the brightest pixel is below a small threshold after that subtraction, I assume that the LED is occluded, and the frame is discarded, never to be used to determine LED positions. The result after applying the fix looks like so:
 ![[led_stage_2_reject_missing_reflections.png]]
 
-Much better. However, there is still an issue remaining: After rejecting occluded samples, some LEDs will have no data at all, and I am thus unable to calculate a position for them. To solve that, I added an interpolation step. The code for this is kind of fiddly and specific to my setup, so I will only briefly describe it. I knew how the LED strips are laid out. For each known LED position, I determined which LED strip and which index on the strip the LED corresponds to. I wrote each known LED's direction to a table indexed by strip and index-in-strip. For each unknown LED position (the missing entries in the table), I determined the neighboring LEDs and interpolated the direction from the dome center between them using a spherical lerp, then placed the LED on the fitted sphere. The result looks like so, with the interpolated LEDs colored orange:![[Pasted image 20261115022542.png]]
+Much better. However, there is still an issue remaining: After rejecting occluded samples, some LEDs will have no data at all, and I am thus unable to calculate a position for them. To solve that, I added an interpolation step. The code for this is quite fiddly and specific to my setup, so I will only briefly describe it. For each known LED position, I determined which LED strip and which index on the strip the LED corresponds to, using knowledge about the layout of LED strips. I wrote each known LED's direction from the dome center to a table indexed by strip and index-in-strip. For each unknown LED (the missing entries in the table), I determined the neighboring LEDs and interpolated the direction from the dome center between them using a spherical lerp, then placed the LED on the fitted sphere. The result looks like so, with the interpolated LEDs colored orange:![[Pasted image 20261115022542.png]]
 Close enough!
 ### Image preparation
 - Exposure, white balance, gain
@@ -297,11 +297,61 @@ Close enough!
 - Debayering
 - Cropping
 - White card sweep and shadowmasks
-## BRDF tabulation
-#### BTF vs BRDF
-#### Isotropic vs anisotropic BRDF
-#### MERL parameterization and isoptropic vs anisotropic BRDF
-#### Making the data usable
+## BRDF capture
+With all the preparatory calibration in place, its time to talk about using the machine to actually capture some BRDFs. A BRDF is just a mathematical function with many possible representations. Before I talk about the capture process, I'd like to spend some text discussing possible representations, and what I opted for.
+
+> Note: Schröder's thesis uses the term "BRDF" throughout, but what they are capturing isn't actually a BRDF at all. Rather, it is a 'Bidirectional Texture Function' a.k.a. BTF, coined in  ["Reflectance and texture of real-world surfaces"](https://dl.acm.org/doi/10.1145/300776.300778). The BTF is a function of 6 inputs, as opposed to the BRDF's 4. The 2 additional inputs represent a position on the sample surface. The BTF thus encodes spatial variation in addition to angular, and the 'texture' of the captured sample is baked into the function. I was less interested in this kind of capture, so I won't spend more time discussing BTFs.
+#### The MERL format and isotropy
+If you have looked into material capture before, there is a good chance you have stumbled upon the [MERL BRDF database](https://cdfg.mit.edu/wojciech/brdfdatabase/). It's a collection of measured BRDFs for 100 materials, made as part of the 2003 paper ["A Data-Driven Reflectance Model"](https://cdfg.mit.edu/pdf/journal/2003-matusik-a-data-driven-reflectance-model.pdf). As part of their work, the authors defined a storage format for BRDFs, which has since become a kind of standard. For example, [Disney's BRDF viewer](https://github.com/wdas/brdf) uses it! Although this format has largely been superseded by far superior ones such as [RGL's BSDF format](https://rgl.epfl.ch/pages/lab/material-database), I still chose to use it due to its simplicity and for easy comparison with the MERL database.
+
+![[Pasted image 20261203224649.png]]
+_The materials of the MERL database. Image from the [original paper](https://cdfg.mit.edu/pdf/journal/2003-matusik-a-data-driven-reflectance-model.pdf)._
+
+The MERL format was made specifically for _isotropic_ BRDFs. A BRDF is called isotropic when it is unchanged by rotating both the incoming and outgoing directions together around the normal. It then only depends on three angles: The polar angles $\theta_i$, $\theta_o$ and the difference in azimuthal angles $\phi_i - \phi_o$, rather than four. The counterpart to isotropic BRDFs are _anisotropic_ ones, which change appearance as the surface is rotate around its normal. Most common materials are (nearly) isotropic. Common examples of anisotropic include brushed metals and silk. I'll talk more about these at a later point.
+![[Pasted image 20261203225805.png]]
+_Anisotropic metals. Figure from [A Graphics Guy's notes](https://agraphicsguynotes.com/posts/sample_anisotropic_microfacet_brdf/)._
+
+Only considering isotropic materials reduces the BRDF from a 4 to 3 dimensional function, which the MERL format uses. To describe the format, I first need to introduce some definitions. 
+
+A BRDF takes as input a light direction $\omega_i$ and view direction $\omega_o$, which are both defined in a coordinate space where the surface normal $n$ is the 'up' vector. These directions can be described by 2 pairs of angles, $\theta_i,\phi_i$ and $\theta_o,\phi_o$. 
+
+The vector halfway between $\omega_i$ and $\omega_o$ is called the _half vector_:
+$$
+h = \frac{\omega_i + \omega_o}{|\omega_i + \omega_o|}
+$$
+This is the direction a [microfacet](https://www.pbr-book.org/3ed-2018/Reflection_Models/Microfacet_Models) must face in order to mirror the light into the camera. The half vector can of course also be described by a pair of angles $\theta_h, \phi_h$.
+
+$\omega_i$ can be defined relative to the half vector $h$ instead of the surface normal $n$, by first rotating $\omega_i$ by $-\phi_h$ around $n$, then by $-\theta_h$ around the axis perpendicular to both $n$ and $h$. Let's call the result $d$, the difference vector. Once again, it can be described by an angle pair $\theta_d, \phi_d$.
+
+The angles $(\theta_h, \phi_h, \theta_d, \phi_d$) describe the same light/view direction pair as ($\theta_i, \phi_i, \theta_o, \phi_o$), just in a different coordinate space. 
+![[Pasted image 20261203232813.png]]
+_Left: Input vectors and half vector in normal-relative coordinate space. Right: Input vectors in half-vector-relative coordinate space._
+
+Since isotropy is assumed, the angle $\phi_h$ can be dropped. Imagine rotating the whole setup, both light and view direction, around the normal $n$. Only $\phi_h$ changes. $\theta_h$, $\theta_d$ and $\phi_d$ stay the same. The BRDF doesn't change under such a rotation, so every value of $\phi_h$ gives the same result, and the BRDF cannot possibly depend on it.
+
+All valid BRDFs obey a property called Helmholtz reciprocity: Swapping the light and view direction makes no difference in the functions output:
+$$
+brdf(\omega_i, \omega_o) = brdf(\omega_o, \omega_i)
+$$
+Swapping the light and view directions leaves the half vector $h$ unchanged, but rotates the difference vector $d$ by 180 degrees around $h$, turning $\phi_d$ into $\phi_d + \pi$. Since the BRDF doesn't change when light and view are swapped, $\phi_d$ and $\phi_d + \pi$ always give the same value, and only the range $[0, \pi)$ needs to be considered for $\phi_d$, rather than the full $[0, 2\pi)$.
+
+We are left with 3 meaningful angles ($\theta_h, \theta_d, \phi_d$). The MERL format quantizes organizes these into a set of bins:
+- $\theta_h$ - 90 bins, where the index is given by $\sqrt(\theta_h / (\pi / 2))$.
+- $\theta_d$ - 90 bins, equally spaced over the range $[0, \pi/2]$.
+- $\phi_d$ - 180 bins, equally spaced over the range $[0, \pi]$.
+The square root in the index calculation for the $\theta_h$ bins results in a higher density of bins near where $\theta_h = 0$, which is exactly where a specular peak will typically appear.
+
+Each MERL format file starts with the 3 dimensions (90, 90, 180) stored as 32 bit integers, followed by 3 full sets of bins, stored as 64 bit floats, one set for each of the 3 color channels R,G,B. The values are scaled by a constant per channel, $1/1500$ for red, $1.15/1500$ for green and $1.66/1500$ for blue. Each file is thus $90 * 90 * 180 * 3 * 8 = 34992000$ bytes, or roughly $33$megabytes.
+
+![[chrome_7NRrCr67h4.gif]]![[Pasted image 20261204000734.png|327]]
+One way to visualize this parameterization is as a 2D texture array indexed by $\phi_d$. The gif above shows how scrubbing through the entries of such a texture array looks for a red plastic material. The right image shows that same material shading a bunny.
+
+Most of each slice represents diffuse reflection. The region where $\theta_h$ is low represents the specular peak. The region where $\theta_d$ is high represents the fresnel peak, where the [fresnel effect](https://www.dorian-iten.com/fresnel/) is strongest.
+
+(TODO Add source for MERL parameterization)
+#### Filling in the format
+With the MERL format described, it's time to talk about I produced files in this format from sets for raw image data captured with the machine.
+
 - White card capture
 - Gallery of captured BRDFs
 ## Fitting PBR maps
